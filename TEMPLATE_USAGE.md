@@ -198,33 +198,21 @@ STUDIES = {
 
 **That's it!** No need to create a separate Python script. The `run_analysis.py` script handles all studies using the configuration from `config.py`.
 
-**For custom analysis logic**: If you need analysis that doesn't fit the standard pattern (different plot types, multiple figures, etc.), you can still create a custom `build_your_custom_analysis.py` script following this pattern:
+**For custom analysis logic**: If you need analysis that doesn't fit the standard pattern (different plot types, multiple figures, etc.) — or a data-fetch step, which belongs in its own script — start from `scripts/_new_script_template.py` rather than an empty file:
 
-```python
-#!/usr/bin/env python
-"""Custom analysis with non-standard outputs."""
-from pathlib import Path
-import pandas as pd
-from docopt import docopt
-from repro_tools import auto_build_record
-
-def main():
-    args = docopt(__doc__)
-
-    # Your custom analysis logic here
-    # ...
-
-    # Generate provenance
-    auto_build_record(
-        artifact_name="your_custom_analysis",
-        out_meta=prov_file,
-        inputs=[input_files],
-        outputs=[output_files],
-    )
-
-if __name__ == "__main__":
-    main()
+```bash
+cp scripts/_new_script_template.py build_your_custom_analysis.py
+env/scripts/runpython build_your_custom_analysis.py --help
 ```
+
+It wires up the four things that are easy to leave out and annoying to retrofit:
+
+- `setup_environment()` — the script survives being run from a Jupyter/IPython/Emacs buffer as well as from the shell (it strips IPython's own argv flags, which otherwise confuse docopt).
+- `friendly_docopt` — a mistyped flag suggests the right one instead of dumping usage. The usage text *is* the parser, so `--help` cannot drift away from what the script accepts.
+- `print_config` — the run's actual parameters land in the log next to its output.
+- `auto_build_record` — every artifact carries its inputs, outputs, git state and command line. This is the one that matters six months later.
+
+Copy it, don't edit it in place: `make lint` and `make type-check` cover `scripts/`, and keeping the template passing is what stops it rotting into a pattern nobody actually runs.
 
 ### 5. Update Makefile
 
