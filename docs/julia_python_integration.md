@@ -424,27 +424,36 @@ Converting between Python and Julia objects has overhead:
 
 ## Advanced: GPU Support
 
-The template is configured for CPU-only operation. To add GPU support:
+The template is configured for CPU-only operation. To add Julia GPU support on a
+Linux machine with an NVIDIA card:
 
-1. **Set environment variables** before `make environment`:
+1. **Install with CUDA enabled:**
    ```bash
-   export JULIA_ENABLE_CUDA=1
-   export GPU_CUDA_MAJOR=12  # or 13
-   make environment
+   make environment JULIA_ENABLE_CUDA=1
+   ```
+   CUDA.jl goes into `.julia/gpu-env`, a gitignored environment on that machine
+   only, and `env/env.sh` adds it to `JULIA_LOAD_PATH` when it exists. Do **not**
+   add CUDA to `env/Project.toml`: the committed project must instantiate on
+   machines without a GPU, and a test enforces this.
+
+2. **Check that Julia sees the card:**
+   ```bash
+   env/scripts/runjulia -e 'using CUDA; CUDA.versioninfo()'
    ```
 
-2. **Add CUDA.jl** to `env/Project.toml`:
-   ```toml
-   [deps]
-   CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
-   ```
+3. **Ask FixedEffectModels for double precision.** On the GPU it demeans in
+   single precision unless told otherwise (`double_precision` defaults to
+   `method == :cpu`), and in single precision a tight tolerance can report
+   convergence at a wrong answer. Pass `method = :CUDA, double_precision = true,
+   tol = 1e-8`, and compare a GPU run with a CPU run of the same commit before
+   trusting either.
 
-3. **Install CUDA-enabled Python packages** (optional):
+4. **CUDA-enabled Python packages** (optional) are ordinary dependencies that
+   uv locks like any other:
    ```toml
    # pyproject.toml
    dependencies = [
-       "torch",  # with CUDA support
-       "jax[cuda12]",
+       "jax[cuda13]",
    ]
    ```
 

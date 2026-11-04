@@ -58,10 +58,15 @@ The Nix shell provides:
   - Stats: Distributions, StatsModels, FixedEffectModels
   - Data: Arrow, RDatasets
   - Utils: Adapt (GPU), OpenSSL_jll
-- `env/Manifest.toml`: Julia lockfile — **committed**, not regenerated per build.
-  `Project.toml` alone admits any `FixedEffectModels` 1.x, so the Manifest is
-  what actually pins.
-- `env/juliapkg.json`: pins the Julia **binary** version, which `Project.toml`
+- `env/Manifest.toml`: the Julia lockfile. `Project.toml` alone admits any
+  `FixedEffectModels` 1.x, so the manifest is what actually pins. The template
+  does not commit one (a manifest pins only on the Julia it was resolved with);
+  a project turns the pin on with `make -C env julia-pin` and commits the
+  manifest with its hash, after which `julia-check-pin` fails any build that
+  changes it. See
+  [Pinning the Julia packages](julia_python_integration.md#pinning-the-julia-packages).
+- `env/juliapkg.json`: pins juliacall's own packages, and the Julia **binary**
+  when it names an exact version (`"julia": "=1.12.6"`), which `Project.toml`
   cannot. Copied into the juliapkg project before install.
 <!-- julia:end -->
 <!-- stata:start -->
@@ -178,7 +183,9 @@ judges success by the **log**, not by `$?`.
 For exact reproducibility:
 - **Python**: `pyproject.toml` declares; `uv.lock` pins the full transitive closure
 <!-- julia:start -->
-- **Julia**: `env/Manifest.toml` pins packages, `env/juliapkg.json` pins the binary
+- **Julia**: `env/Manifest.toml` pins packages once a project commits it with its
+  hash (`make -C env julia-pin`); `env/juliapkg.json` pins the binary when it
+  names an exact version
 <!-- julia:end -->
 <!-- stata:start -->
 - **Stata**: the ado files are committed; `env/stata-requirements.txt` records

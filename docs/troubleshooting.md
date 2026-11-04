@@ -236,10 +236,9 @@ make -C env julia-install-via-python    # Install Julia packages
 # Check if PythonCall is in env/Project.toml
 grep -i pythoncall env/Project.toml
 
-# If found, edit env/Project.toml and remove the PythonCall line
-# Then retry:
-rm -rf .julia/compiled env/Manifest.toml
-make -C env julia-install-via-python
+# If found, edit env/Project.toml and remove the PythonCall line.
+# Editing Project.toml changes the pin, so relock deliberately:
+make -C env julia-relock
 ```
 
 **Why this happens**: PythonCall is managed by juliacall in `.julia/pyjuliapkg/` and
@@ -257,12 +256,15 @@ wrong project, causing installation to fail.
 make -C env julia-install-via-python
 ```
 
-**Or clean and reinstall**:
+**Or clear the compiled cache and reinstall**:
 ```bash
 rm -rf .julia/compiled
-rm -f env/Manifest.toml
 make -C env julia-install-via-python
 ```
+
+Never delete `env/Manifest.toml` to make an install succeed: it is the pin, and
+the installer instantiates it rather than resolving a new one. To move it on
+purpose, run `make -C env julia-relock`.
 
 ---
 <!-- julia:end -->
