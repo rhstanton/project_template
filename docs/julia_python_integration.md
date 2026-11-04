@@ -112,9 +112,45 @@ The Julia/Python bridge has a few non-obvious version constraints. They were har
 ### Upgrading the Julia stack safely
 
 1. Bump the `juliacall` pin in `pyproject.toml`, then `uv lock && uv sync`.
-2. `rm .julia/Manifest.toml` and run `make environment`, so juliapkg re-resolves `PythonCall` to the version matching the installed Julia (a stale Manifest causes an "empty intersection" resolve error).
+2. `rm .julia/Manifest.toml` and run `make environment`, so juliapkg re-resolves `PythonCall` to the version matching the installed Julia (a stale Manifest causes an "empty intersection" resolve error). That is juliapkg's own manifest in the depot, **not** `env/Manifest.toml`, which pins the analysis packages and is moved only with `make -C env julia-relock`.
 3. `make all` (exercises `run_did.py`'s pandas→Julia conversion) and `make check`.
 4. Rebuild the Docker image and confirm it still reproduces the artifacts.
+
+## Pinning the Julia packages
+
+`env/Project.toml` admits ranges (any `FixedEffectModels` 1.x), so the package versions that compute a project's results are fixed only by `env/Manifest.toml`. This section describes how the build treats that file; the history behind each rule is in comments in `env/scripts/install_julia.py` and `env/Makefile`, most of it found first in a downstream project and ported here on November 4, 2026.
+
+### What the build does
+
+- **It instantiates and never resolves.** `install_julia.py` and `make -C env julia-instantiate` call `Pkg.instantiate()`, which installs exactly what the manifest records without consulting the registry, and resolves only when there is no manifest (a fresh clone of the template). Nothing calls `Pkg.resolve()`, `Pkg.update()` or `Pkg.add()` on `env/`: those re-check the manifest against the live registry, which can be edited retroactively, and in the downstream project a single such edit made every fresh build re-resolve about 75 packages while reporting success. The one `Pkg.add` is for CUDA.jl, into the machine-local `.julia/gpu-env`, which nothing pins.
+- **It never moves, renames or deletes `env/Manifest.toml`.** Earlier versions hid it during the juliacall import, and on a failed install deleted it or moved it aside to re-resolve. Each of those could lose a project's pin.
+- **A failed install is retried up to ten times, each after deleting `.julia/compiled`.** On macOS 27 the kernel intermittently kills a Julia process that loads a package image it has just compiled, and a rejected image stays rejected until the cache is cleared; about 60% of cold attempts were killed in testing, and ten attempts leave under a 1% chance of failing. `julia-instantiate` also loads every dependency once inside its retry loop, so no image meets its first load in an analysis. Where nothing fails, each step runs once. A failure that survives the retries stops the build; nothing is re-resolved.
+- **If `env/juliapkg.json` pins an exact Julia** (`"julia": "=1.12.6"`), a bundled Julia of any other version is removed so that juliapkg installs the pinned one; juliapkg itself does not check the version of a Julia it has already installed. The template's `juliapkg.json` has no `"julia"` key (an exact pin cannot be portable; see the comment above `julia-install-via-python` in `env/Makefile`), and then the bundled Julia is used as it is.
+
+### The pin check
+
+`make -C env julia-check-pin` runs at the end of `julia-instantiate`, and so of `make environment`. It compares `env/Manifest.toml` with the hash in `env/Manifest.toml.sha256`, because Pkg rewrites a manifest it cannot install as recorded instead of failing, so after a build the manifest's own contents prove nothing. It works without git, as a replication package shipped as an archive must.
+
+| State | Result |
+|---|---|
+| No `env/Manifest.toml.sha256`, manifest not committed (the template) | Prints that the pin is not enabled and versions were not verified; passes |
+| No `env/Manifest.toml.sha256`, manifest committed | **Fails**: a pin nothing can verify |
+| `env/Manifest.toml.sha256` present, manifest matches | Passes: the pinned versions were installed |
+| `env/Manifest.toml.sha256` present, manifest changed or missing | **Fails**: `NOT REPRODUCING THE PINNED JULIA PACKAGES` |
+
+The template commits neither file: a manifest pins packages only for the Julia it was resolved with, and which Julia a machine can install depends on its Python's OpenSSL (see "Version coupling & gotchas" above). A project, which knows its platforms, should turn the check on:
+
+1. Run `make environment` on the machines the project must build on.
+2. Record the hash. This refuses if a hash already exists, or if a committed manifest has been modified by the build:
+
+   ```bash
+   make -C env julia-pin
+   ```
+
+3. In `.gitignore`, delete the `/env/Manifest.toml` line and add `!/env/Manifest.toml.sha256`.
+4. Commit `env/Manifest.toml` and `env/Manifest.toml.sha256` together.
+
+From then on the pin moves only deliberately, with `make -C env julia-relock`, which runs `Pkg.update()`, rewrites the hash to match and says the pin has moved. Re-run the acceptance test (`make check-baseline`) before trusting results built with a moved pin. If the check fails after a build, restore the manifest with `git checkout env/Manifest.toml` and run `make -C env julia-instantiate` again; a failure that persists usually means this machine runs a different Julia than the manifest was resolved with.
 
 ## Usage Patterns
 
@@ -278,12 +314,13 @@ make -C env julia-install-via-python
 
 ### Julia precompilation fails
 
-Clear cache and retry:
+The build already retries up to ten times over a cleared compiled cache (see "Pinning the Julia packages"). If it still fails, clear the cache and run it again:
 ```bash
 rm -rf .julia/compiled
-rm -rf env/Manifest.toml
-make -C env julia-install-via-python
+make -C env julia-install-via-python julia-instantiate
 ```
+
+Do not delete `env/Manifest.toml` to get past a failure. In the template it would only be re-resolved, but in a project that commits it, it is the pin: deleting it makes `julia-instantiate` refuse, and a manifest regenerated in its place fails the pin check.
 
 ### "Project.toml is for a package, not an environment"
 
@@ -358,7 +395,7 @@ exec "$BUNDLED_JULIA" --project="$JULIA_PROJECT" "$@"
 2. **Keep environments separate**: Don't install Julia packages via juliacall in scripts (use `env/Project.toml`)
 3. **Disable CondaPkg**: Always set `JULIA_CONDAPKG_BACKEND=Null`
 4. **Local depot**: Keep `.julia/` in repo root, not global `~/.julia/`
-5. **Version control**: Commit `env/Project.toml` but NOT `env/Manifest.toml` (platform-specific)
+5. **Version control**: Commit `env/Project.toml`. The template does not commit `env/Manifest.toml`, because it cannot control which Julia a machine installs; a project should commit it with `env/Manifest.toml.sha256` (see "Pinning the Julia packages")
 
 ## Performance Considerations
 

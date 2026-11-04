@@ -7,11 +7,17 @@ Julia if not already present. This allows 'make environment' to set up
 the complete environment in one command.
 """
 
-import atexit
+import contextlib
+import json
 import os
 import shutil
 import subprocess
 import sys
+
+# Attempts at the Julia package install, each after clearing the compiled cache.
+# The comment above the retry loop explains why clearing is what makes a retry
+# work. Ported from fire, 2026-11-04.
+JULIA_INSTALL_ATTEMPTS = 10
 
 print("=" * 80)
 print("Installing Julia via juliacall...")
@@ -52,12 +58,74 @@ if filtered != path_parts:
     os.environ["PATH"] = os.pathsep.join(filtered)
     print("Removed juliaup from PATH (project uses repo-local Julia only)")
 
-# Prefer the bundled Julia in .julia/pyjuliapkg/install/bin/julia
+
+def _pinned_julia_spec() -> str:
+    """The "julia" entry of env/juliapkg.json, or "" when it pins none.
+
+    The template's juliapkg.json deliberately has no "julia" key (an exact Julia
+    pin cannot be portable; see env/Makefile above julia-install-via-python), but
+    a project that knows its platforms may add one. fire's version of this code
+    read json.load(f)["julia"] and so raised KeyError on the template's file.
+    """
+    try:
+        with open(os.path.join(env_dir, "juliapkg.json")) as f:
+            spec = json.load(f).get("julia", "")
+    except FileNotFoundError:
+        return ""
+    return spec.strip() if isinstance(spec, str) else ""
+
+
+# Prefer the bundled Julia in .julia/pyjuliapkg/install/bin/julia -- but, when
+# env/juliapkg.json pins an exact Julia ("=1.12.6"), only at that version.
+# Ported from fire, 2026-11-04.
+#
+# A bundled Julia is handed to juliapkg as PYTHON_JULIAPKG_EXE, an override under
+# which juliapkg never checks the version. So a depot built under an older pin
+# kept its old Julia through every later `make environment`: on 2026-10-26 a fire
+# checkout was still running 1.12.4 against a 1.12.6 pin and manifest, and the
+# pin check passed, because it compares only the manifest. Any other version is
+# removed here so that juliapkg installs the pinned one. With no exact pin (the
+# template's own juliapkg.json) there is nothing to compare against, and the
+# bundled Julia is used as it is.
 bundled_julia = os.path.join(julia_depot, "pyjuliapkg", "install", "bin", "julia")
+julia_spec = _pinned_julia_spec()
+if os.path.isfile(bundled_julia) and julia_spec.startswith("="):
+    pinned = julia_spec.lstrip("=")
+    try:
+        found = subprocess.run(
+            [bundled_julia, "--startup-file=no", "-e", "print(VERSION)"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except OSError:
+        found = ""
+    if found != pinned:
+        print(
+            f"Bundled Julia is {found or 'unusable'}, but env/juliapkg.json pins "
+            f"{pinned}; removing it so the pinned Julia is installed."
+        )
+        shutil.rmtree(os.path.join(julia_depot, "pyjuliapkg", "install"))
+        # juliapkg's own record still names the old executable and its
+        # resolution. These are files in the juliapkg project under .julia/ --
+        # .julia/Manifest.toml is juliapkg's, NOT env/Manifest.toml.
+        for stale in ("pyjuliapkg/meta.json", "Manifest.toml"):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(julia_depot, stale))
+
 if os.path.isfile(bundled_julia):
     os.environ["PYTHON_JULIAPKG_EXE"] = bundled_julia
     print(f"Using bundled Julia at {bundled_julia}")
 else:
+    # There is no repo-local Julia (or it was just removed above), so any
+    # PYTHON_JULIAPKG_EXE in the environment points at a binary that is not this
+    # project's: another checkout's, or the one just deleted, which env.sh
+    # exported before this script started. Left in place it wins -- juliapkg
+    # uses it and never installs the right Julia here. env.sh already unsets it
+    # when there is no bundled Julia; this covers the removal above and any
+    # caller that bypassed env.sh.
+    stale_exe = os.environ.pop("PYTHON_JULIAPKG_EXE", None)
+    if stale_exe and not stale_exe.startswith(repo_root):
+        print(f"Ignoring inherited PYTHON_JULIAPKG_EXE outside this repo: {stale_exe}")
     print("No bundled Julia yet; juliacall will install one into .julia/pyjuliapkg/")
 
 # Let juliacall download Julia to project-local location
@@ -105,49 +173,21 @@ else:
 # to still serve the pinned versions, and then breaks every future clone.
 os.environ.pop("JULIA_LOAD_PATH", None)
 
-# Temporarily hide Manifest.toml during juliacall import to avoid
-# chicken-egg problem: Manifest references PythonCall, but depot doesn't have it yet.
-# The Manifest will be properly generated during Pkg.instantiate() below.
-manifest_path = os.path.join(env_dir, "Manifest.toml")
-manifest_backup = None
-if os.path.exists(manifest_path):
-    manifest_backup = manifest_path + ".backup"
-    try:
-        shutil.move(manifest_path, manifest_backup)
-        print("Temporarily moved Manifest.toml aside for juliacall import")
-    except Exception as e:
-        print(f"⚠ Could not move Manifest.toml: {e}")
-        manifest_backup = None
-
-
-def _restore_manifest() -> None:
-    """Put the committed pin back, whatever happened in between.
-
-    Registered with atexit because the window between moving the manifest aside
-    and restoring it is a real hazard: a build interrupted there (Ctrl-C, a
-    crash, a killed CI job) leaves the repository with no Manifest.toml and a
-    stray Manifest.toml.backup. The pin is the file this whole arrangement
-    exists to protect, so losing it to an interrupted build is the worst
-    available outcome.
-
-    The restore on the success path below runs first, leaving this a no-op.
-    """
-    if manifest_backup and os.path.exists(manifest_backup):
-        if not os.path.exists(manifest_path):
-            try:
-                shutil.move(manifest_backup, manifest_path)
-                print("Restored Manifest.toml on exit (the committed pin)")
-            except Exception as exc:  # pragma: no cover - best effort at exit
-                print(
-                    "⚠ Could not restore Manifest.toml: "
-                    f"{exc}\n  Restore it by hand: "
-                    f"mv {manifest_backup} {manifest_path}",
-                    file=sys.stderr,
-                )
-
-
-if manifest_backup:
-    atexit.register(_restore_manifest)
+# env/Manifest.toml is NOT moved aside for the juliacall import, and nothing in
+# this script moves, renames or deletes it.
+#
+# Until 2026-11-04 it was hidden here and restored afterwards (by an atexit
+# handler if the build died), because "the manifest references PythonCall, which
+# the depot does not have yet". That reason expired when JULIA_LOAD_PATH began
+# to be cleared just above (2026-08-18): juliacall starts Julia with
+# --project=<the juliapkg project in .julia/>, so with the default load path
+# env/ is not consulted during the import at all. What remained was the hazard.
+# On macOS 27 the kernel can SIGKILL a process loading a freshly compiled
+# package image (see the retry loop below), this import loads PythonCall's, and
+# atexit does not run on SIGKILL -- so a killed import would have left the
+# project with no Manifest.toml and its pin stranded in Manifest.toml.backup.
+# fire never hid its manifest, which does list PythonCall, and fresh builds
+# bootstrapped cleanly on macOS 27 and Linux on 2026-10-26.
 
 
 def _retry_after_instantiate(err):
@@ -220,31 +260,6 @@ try:
     print("✓ juliacall imported successfully")
     print()
 
-    # RESTORE Manifest.toml. Hiding it for the juliacall import is legitimate --
-    # the manifest references PythonCall, which the depot does not have yet --
-    # but this used to DELETE it instead, "let Pkg.instantiate() generate a fresh
-    # one from env/Project.toml".
-    #
-    # That silently discarded the committed pin on every build. Project.toml
-    # admits any FixedEffectModels 1.x; the Manifest is what fixes the exact
-    # versions, and re-resolving from Project.toml is precisely what committing
-    # it was meant to prevent. It was invisible on the machine it was written on,
-    # because a fresh resolution there reproduced the same versions and left the
-    # file unchanged in `git status` -- correct by coincidence, not by design.
-    if manifest_backup and os.path.exists(manifest_backup):
-        try:
-            shutil.move(manifest_backup, manifest_path)
-            print("Restored Manifest.toml (the committed pin)")
-        except Exception as e:
-            print(f"⚠ Could not restore Manifest.toml: {e}", file=sys.stderr)
-            print(
-                "  The environment will re-resolve from Project.toml, which",
-                file=sys.stderr,
-            )
-            print(
-                "  does NOT reproduce the committed package versions.", file=sys.stderr
-            )
-
     # Check Julia version
     julia_version = jl.seval("VERSION")
     print(f"✓ Julia version: {julia_version}")
@@ -280,7 +295,6 @@ try:
     # CRITICAL: Unset JULIA_PROJECT so Pkg.activate() in Julia code can work
     # juliacall may have set this to the depot project
     julia_env.pop("JULIA_PROJECT", None)
-    julia_env.pop("JULIAPKG_PROJECT", None)
     # CRITICAL: Also drop JULIA_LOAD_PATH. runpython exports it as
     # "env:.julia:@stdlib" (an explicit list with no `@` token), which would
     # shadow Pkg.activate(): the activated GPU env (.julia/gpu-env) would not be
@@ -304,18 +318,22 @@ try:
 
         println("Active project: ", Base.active_project())
 
-        # instantiate() ONLY -- deliberately no Pkg.resolve() before it.
+        # instantiate() ONLY -- never resolve, update or add in this project.
         #
-        # resolve() recomputes the dependency graph and rewrites Manifest.toml,
-        # which would undo the restore just performed and re-derive versions from
-        # Project.toml's loose bounds. instantiate() installs exactly what the
-        # manifest says, and resolves from scratch only when there is no manifest
-        # -- so it is correct both for a fresh clone and for one with a pin.
+        # resolve() re-checks the manifest against the LIVE registry's compat
+        # data, which the registry edits retroactively: in fire, General
+        # declared a committed CUDA_Runtime_jll / CUDA_Driver_jll pair
+        # incompatible on 2026-08-16, so resolve failed on every fresh build
+        # and the retry re-resolved about 75 packages (FixedEffectModels among
+        # them) while the build reported success. instantiate() installs
+        # exactly what the manifest records without consulting registry compat,
+        # and resolves from scratch only when there is no manifest -- so it is
+        # correct both for a fresh template clone and for a project's pin.
         #
-        # If it cannot satisfy the manifest (typically a manifest written by a
-        # newer Julia than the one installed here), it should fail loudly rather
-        # than quietly substitute different versions. That failure is real
-        # information: a Manifest is tied to a Julia version.
+        # If Pkg cannot install the manifest as recorded (typically one written
+        # by a different Julia), it rewrites it rather than failing; the
+        # julia-check-pin step in env/Makefile then fails the build in a
+        # project that has turned the pin on.
         println("Installing packages from Manifest.toml (or resolving if absent)...")
         Pkg.instantiate()
         """
@@ -327,6 +345,11 @@ try:
     # (e.g. a Mac) never pulls it in — and leaves the working tree clean. At runtime
     # run_did.py layers this env onto JULIA_LOAD_PATH when it exists, so `using CUDA`
     # resolves on a GPU machine and is simply absent everywhere else.
+    #
+    # Pkg.add resolves against the live registry, which is why fire stopped
+    # calling it on its pinned project (2026-10-26). Here it runs only after
+    # activating gpu-env, a machine-local environment that nothing pins, and
+    # env/ is re-activated before anything else happens.
     gpu_env_dir = os.path.join(julia_depot, "gpu-env")
     if want_cuda:
         julia_code_parts.append(f"""
@@ -377,57 +400,52 @@ try:
     def run_julia_install():
         return subprocess.run(cmd, env=julia_env, cwd=env_dir).returncode == 0
 
-    if not run_julia_install():
+    # Each retry clears the compiled cache first, and that is the whole cure.
+    # Ported from fire, 2026-11-04.
+    #
+    # On macOS 27 the kernel intermittently kills a Julia process that loads a
+    # package image it has just compiled: "SIGKILL (Code Signature Invalid)",
+    # CODESIGNING / Invalid Page, in dyld (the crash reports are in
+    # ~/Library/Logs/DiagnosticReports/julia-*.ips). Julia prints no error of its
+    # own, so the build reports a random set of packages as failed. Worse, the
+    # rejected file stays rejected: in fire on 2026-10-26, retrying over the same
+    # cache failed six times in a row on the identical 84 packages, while every
+    # retry over a cleared cache was a fresh draw. A serial retry over the same
+    # cache failed the same way, so serial precompilation is not the cure
+    # either. About 60% of cold attempts on a macOS 27 laptop were killed (10 of
+    # 16); ten attempts leave well under a 1% chance of failing. Packages that
+    # had loaded once never failed again (20 of 20), so env/Makefile's
+    # julia-instantiate, which runs after this, also loads every dependency once
+    # inside its own retry loop. Where nothing fails, this loop runs once.
+    #
+    # Retries never touch env/Manifest.toml.
+    #
+    # The retry used to delete the manifest (until 2026-08-18), then move it
+    # aside and announce that the result was not a reproduction (until
+    # 2026-11-04), so that it could resolve afresh. Either way a failed install
+    # in a project that commits its manifest rebuilt the Julia stack against
+    # whatever the registry offered that day. In fire that turned out on
+    # 2026-10-26 to be every fresh build, and the build went on to report
+    # success. The install now only instantiates, so a failure that survives
+    # these retries is a network, disk or depot problem, and re-resolving cannot
+    # be the cure. If it still fails, fail.
+    compiled_dir = os.path.join(julia_depot, "compiled")
+    for attempt in range(1, JULIA_INSTALL_ATTEMPTS + 1):
+        if run_julia_install():
+            break
         print()
-        print("✗ Julia package installation failed")
-        print("Retrying after cleanup (compiled cache + Manifest.toml)...")
-        compiled_dir = os.path.join(julia_depot, "compiled")
-        manifest_path = os.path.join(env_dir, "Manifest.toml")
-
-        if os.path.isdir(compiled_dir):
-            try:
-                shutil.rmtree(compiled_dir)
-                print(f"  Removed compiled cache: {compiled_dir}")
-            except Exception as cleanup_err:
-                print(f"  ⚠ Failed to remove compiled cache: {cleanup_err}")
-
-        # Move the manifest aside; do NOT delete it.
-        #
-        # This retry path exists to recover from a corrupt depot, and it used to
-        # `os.remove` the manifest so the retry could resolve afresh. On this
-        # template that is survivable, because env/Manifest.toml is deliberately
-        # untracked here -- but this script is what every GENERATED project
-        # runs, and those commit their manifest. There, a failed package install
-        # silently destroyed the committed pin and rebuilt against whatever the
-        # registry offered that day, which is the exact outcome committing a
-        # manifest exists to prevent.
-        #
-        # The main bootstrap path above was fixed the same way earlier: it also
-        # deleted the manifest, "to let Pkg.instantiate() generate a fresh one".
-        # Moving it keeps the retry working and the pin recoverable, and the
-        # warning says plainly that the result is not a reproduction.
-        if os.path.exists(manifest_path):
-            retry_backup = manifest_path + ".before-retry"
-            try:
-                shutil.move(manifest_path, retry_backup)
-                print()
-                print("  ⚠ MOVED Manifest.toml ASIDE TO RETRY")
-                print(f"    {manifest_path}")
-                print(f"    -> {retry_backup}")
-                print("    The retry will RE-RESOLVE package versions, so the")
-                print("    result does NOT reproduce the committed pin. Restore")
-                print("    it once the environment builds:")
-                print(f"      mv {retry_backup} {manifest_path}")
-                print("      make -C env julia-instantiate")
-                print()
-            except Exception as cleanup_err:
-                print(f"  ⚠ Failed to move Manifest.toml aside: {cleanup_err}")
-
-        print("Retrying Julia package installation...")
-        if not run_julia_install():
-            print()
-            print("✗ Julia package installation failed after retry")
+        print(
+            f"✗ Julia package installation failed "
+            f"(attempt {attempt} of {JULIA_INSTALL_ATTEMPTS})"
+        )
+        if attempt == JULIA_INSTALL_ATTEMPTS:
+            print("  env/Manifest.toml was left as it is; nothing was re-resolved.")
+            print("  Check the errors above (network, disk, depot).")
             sys.exit(1)
+        if os.path.isdir(compiled_dir):
+            shutil.rmtree(compiled_dir, ignore_errors=True)
+            print(f"  Removed compiled cache: {compiled_dir}")
+        print("Retrying after clearing the compiled cache (the manifest is kept)...")
 
     # Clean up stray pyjuliapkg directory
     stray_pyjuliapkg = os.path.join(env_dir, "pyjuliapkg")

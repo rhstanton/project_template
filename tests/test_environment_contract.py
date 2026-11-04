@@ -95,6 +95,39 @@ def executable_source(text: str) -> str:
     return " ".join(out)
 
 
+def code_without_prose(text: str) -> str:
+    """Python source minus docstrings and `#` comments, KEEPING other strings.
+
+    executable_source() drops every string, which is right for Python calls and
+    wrong for install_julia.py's Julia program: that program IS a string, and
+    the Pkg.resolve() fire's install ran (until 2026-10-26) lived inside it, so a
+    check built on executable_source() could never have seen it. This keeps the
+    embedded Julia, drops docstrings by walking the AST, and drops `#` comments
+    of either language by cutting each line at its first `#`.
+    """
+    import ast
+
+    doc_lines: set[int] = set()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                first = body[0].lineno
+                doc_lines.update(range(first, (body[0].end_lineno or first) + 1))
+    return "\n".join(
+        line.split("#")[0]
+        for number, line in enumerate(text.splitlines(), start=1)
+        if number not in doc_lines and line.split("#")[0].strip()
+    )
+
+
 def source_env(extra: dict[str, str] | None = None, root: Path | None = None) -> dict:
     """Source env/env.sh in a clean subshell and return the resulting variables.
 
@@ -372,7 +405,15 @@ class TestJuliaPinning:
         project that knows its platforms may add a "julia" key back; the record
         of what was actually used lives in env/Manifest.toml's julia_version,
         which is provenance rather than constraint.
+
+        Worded for the template, and skipped in a generated project, for the
+        same reason as test_template_does_not_commit_the_manifest: until
+        2026-11-04 it failed in exactly the project its own docstring invites
+        to add the key, and install_julia.py now acts on that key (it replaces
+        a bundled Julia of any other version).
         """
+        if (REPO_ROOT / "template-origin.toml").is_file():
+            pytest.skip("this is a generated project; it may pin the Julia binary")
         path = REPO_ROOT / "env" / "juliapkg.json"
         if not path.is_file():
             pytest.skip("no Julia in this project")
@@ -386,44 +427,100 @@ class TestJuliaPinning:
         )
 
     def test_the_build_does_not_discard_the_committed_manifest(self):
-        """install_julia.py must RESTORE the manifest it hides, not delete it.
+        """install_julia.py must leave env/Manifest.toml exactly where it is.
 
-        It hides env/Manifest.toml during the juliacall import for a real reason
-        (the manifest references PythonCall, which the depot does not have yet),
-        but it used to then delete the backup and let Pkg re-resolve from
-        Project.toml -- silently discarding the committed pin on every build.
-
-        Invisible on the machine it was written on, because a fresh resolution
-        there reproduced the same versions and left `git status` clean. Only a
-        platform that resolves differently would ever have shown it, and this
-        project had no CI at the time.
+        History, each step a real defect. It hid the manifest during the
+        juliacall import and then DELETED the backup "to let Pkg.instantiate()
+        generate a fresh one" -- silently discarding the pin on every build,
+        invisible here because a fresh resolution reproduced the same versions
+        (fixed 2026-08-16 by restoring it). Its failure retry also deleted it,
+        then moved it aside and re-resolved (2026-08-18). As of 2026-11-04 it
+        is not touched at all: the hide guarded nothing once JULIA_LOAD_PATH was
+        cleared before the import, and a SIGKILL during that import -- which
+        macOS 27 delivers -- would have stranded the pin, since atexit does not
+        run on SIGKILL. tests/test_install_julia_safety.py runs the script
+        against a throwaway tree to check the outcome; this checks the source.
         """
         path = REPO_ROOT / "env" / "scripts" / "install_julia.py"
         if not path.is_file():
             pytest.skip("no Julia in this project")
-        # Comments stripped before matching. Without this the assertions below
-        # match the COMMENTS that explain the rule -- which is how the first
-        # version of this test failed, and how a sibling test failed earlier the
-        # same day. Prose about a rule is not a violation of it.
-        code = strip_comments(path.read_text())
-        # For the "never calls X" assertions below, comments are not enough:
-        # docstrings mention these calls when explaining why they are absent.
-        runnable = executable_source(path.read_text())
+        # Comments and docstrings stripped before matching. Without this the
+        # assertions below match the PROSE that explains the rule -- which is how
+        # the first version of this test failed, and how a sibling test failed
+        # earlier the same day. Prose about a rule is not a violation of it.
+        code = code_without_prose(path.read_text())
+        assert "Pkg.instantiate()" in code, (
+            "the stripped source lost the Julia program, so the checks below "
+            "would pass vacuously"
+        )
 
-        assert "shutil.move(manifest_backup, manifest_path)" in code, (
-            "install_julia.py does not restore the manifest it moved aside. "
-            "Without the restore, the committed Manifest.toml pins nothing."
+        for construct in (
+            "shutil.move(manifest",
+            "os.remove(manifest",
+            "os.rename(manifest",
+            "Manifest.toml.backup",
+            ".before-retry",
+            "atexit",
+        ):
+            assert construct not in code, (
+                f"install_julia.py contains {construct!r}. The install must never "
+                "move, rename or delete env/Manifest.toml: a project's pin is that "
+                "file, and every way of displacing it has once lost it."
+            )
+        # A Pkg.resolve() would live inside the Julia program, which is a string,
+        # so this needs code_without_prose(), not executable_source().
+        assert "Pkg.resolve(" not in code, (
+            "install_julia.py calls Pkg.resolve(), which re-checks the manifest "
+            "against the live registry and rewrites it. Pkg.instantiate() alone "
+            "installs an existing manifest and resolves only when there is none."
         )
-        assert "os.remove ( manifest_backup )" not in runnable, (
-            "install_julia.py deletes the manifest backup, which discards the "
-            "committed pin and re-resolves from Project.toml's loose bounds."
+
+    def test_no_makefile_exports_the_dead_juliapkg_project_name(self):
+        """JULIAPKG_PROJECT is read by nothing, so exporting it only misleads.
+
+        juliapkg reads options named "PYTHON_JULIAPKG_" + option; the bare name
+        does nothing. env/Makefile exported it anyway (to env/, where the real
+        PYTHON_JULIAPKG_PROJECT points at .julia) until 2026-11-04, after
+        runjulia had already dropped its copy. Asserted by outcome: what a
+        recipe run by env/Makefile actually sees in its environment.
+        """
+        clean = {k: v for k, v in os.environ.items() if k != "JULIAPKG_PROJECT"}
+        clean.pop("MAKEFLAGS", None)
+        clean.pop("MAKELEVEL", None)
+        result = subprocess.run(
+            [
+                "make",
+                "--no-print-directory",
+                "-C",
+                str(REPO_ROOT / "env"),
+                "--eval=_print_exported_env: ; @env",
+                "_print_exported_env",
+            ],
+            capture_output=True,
+            text=True,
+            env=clean,
+            timeout=120,
         )
-        assert "Pkg.resolve ( )" not in runnable and "Pkg.resolve()" not in runnable, (
-            "install_julia.py calls Pkg.resolve(), which rewrites Manifest.toml "
-            "and re-derives versions from Project.toml -- undoing the restore. "
-            "Pkg.instantiate() alone honors an existing manifest and resolves "
-            "from scratch only when none exists."
+        assert result.returncode == 0, result.stderr
+        exported = {line.split("=", 1)[0] for line in result.stdout.splitlines()}
+        assert "PYTHON_JULIAPKG_PROJECT" in exported, (
+            "the probe saw no PYTHON_JULIAPKG_PROJECT either, so it is not "
+            "reading env/Makefile's exports and proves nothing"
         )
+        assert "JULIAPKG_PROJECT" not in exported, (
+            "env/Makefile exports JULIAPKG_PROJECT, a name juliapkg never reads"
+        )
+        for path in (
+            REPO_ROOT / "env" / "env.sh",
+            REPO_ROOT / "env" / "scripts" / "runjulia",
+            REPO_ROOT / "env" / "scripts" / "runpython",
+            REPO_ROOT / "env" / "scripts" / "install_julia.py",
+        ):
+            if path.is_file():
+                code = strip_comments(path.read_text())
+                assert not re.search(r"(?<![A-Z_])JULIAPKG_PROJECT", code), (
+                    f"{path.relative_to(REPO_ROOT)} sets or reads JULIAPKG_PROJECT"
+                )
 
     def test_julia_version_floor_matches_what_juliacall_requires(self):
         """runjulia's warning threshold must not exceed what platforms can install.

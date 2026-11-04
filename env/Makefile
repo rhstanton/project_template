@@ -20,7 +20,11 @@ VENV := $(abspath $(ENV_DIR)/../.venv)
 
 # Julia configuration
 export JULIA_PROJECT := $(strip $(ENV_DIR))
-export JULIAPKG_PROJECT := $(JULIA_PROJECT)
+# There is deliberately no JULIAPKG_PROJECT. This file exported it until
+# 2026-11-04, and nothing reads that name: juliapkg reads only options prefixed
+# PYTHON_JULIAPKG_ (juliapkg/state.py builds the name as "PYTHON_JULIAPKG_" +
+# option), and the real one is set below. runjulia had carried the same dead
+# name, with a different value, until env/env.sh replaced its block.
 # keep depot local to the repo (../.julia at repo root)
 export JULIA_DEPOT_PATH := $(abspath $(ENV_DIR)/../.julia)
 export PYTHON_JULIACALL_HANDLE_SIGNALS := yes
@@ -66,7 +70,7 @@ julia-install-via-python:
 	@echo ">> Installing Julia via juliacall..."
 	@cd $(REPO_ROOT) && JULIA_ENABLE_CUDA=$(JULIA_ENABLE_CUDA) env/scripts/runpython env/scripts/install_julia.py
 
-# Instantiate env/Project.toml against the committed env/Manifest.toml.
+# Instantiate env/Project.toml against env/Manifest.toml.
 #
 # The Manifest is the pin that matters. Project.toml alone admits any
 # FixedEffectModels 1.x, and "any 1.x" is not hypothetical drift: between two
@@ -76,19 +80,30 @@ julia-install-via-python:
 #
 # Kept separate from julia-install-via-python because that step populates the
 # *juliapkg* project (PythonCall), a different environment from this one.
-# A Manifest pins packages *for the Julia version it was resolved with*. On a
-# different Julia, Pkg emits
 #
-#   ┌ Warning: The active manifest file has dependencies that were resolved with
-#   │ a different julia version (1.12.4). Unexpected behavior may occur.
-#   ┌ Warning: The project dependencies or compat requirements have changed
-#   │ since the manifest was last resolved.
+# Each attempt instantiates, precompiles and then loads every dependency once
+# (JULIA_WARMUP), and each retry first clears the compiled cache. Ported from
+# fire 2026-11-04. On macOS 27 the kernel intermittently SIGKILLs a Julia
+# process that loads a package image for the first time, and a rejected image
+# stays rejected: in fire on 2026-10-26, six retries over the same cache failed
+# on the same 84 packages, while every retry over a cleared cache was a fresh
+# draw. About 60% of cold attempts were killed (10 of 16); ten attempts leave
+# well under a 1% chance of failing (0.6^10). Loading every dependency inside
+# the loop means each image meets its first load here, where a kill is retried,
+# rather than in somebody's first analysis. install_julia.py, which runs before
+# this, retries the same way and has the details.
 #
-# and then RE-RESOLVES and carries on. The build goes green while reproducing
-# versions other than the pinned ones, and the only evidence is two warnings
-# several hundred lines into a log nobody reads. So say it plainly at the end,
-# where it is visible: a green build that is not reproducing the pin should not
-# look identical to one that is.
+# The recipe must not contain $(MAKE) -- which is why the pin check below is a
+# variable and not `$(MAKE) julia-check-pin`. With .ONESHELL the recipe is a
+# single shell command, and make executes a command that mentions $(MAKE) even
+# under `make -n`, so `make -n environment` (which the tests and CI run to
+# inspect the plan) would really instantiate, precompile and load the Julia
+# stack. fire's recipe had exactly that line.
+JULIA_PRECOMPILE_ATTEMPTS := 10
+# A load that merely errors is reported and the attempt goes on; a kill takes
+# the process down and fails the attempt, which is what the retry is for.
+JULIA_WARMUP := for d in keys(Pkg.project().dependencies); try; Base.require(Main, Symbol(d)); catch e; @warn "warm-up: could not load $$d" exception = e; end; end
+
 .PHONY: julia-instantiate
 julia-instantiate:
 	@echo ">> Instantiating env/ from Manifest.toml"
@@ -100,47 +115,150 @@ julia-instantiate:
 	# are current today and calls the build a success. A missing pin is a
 	# different problem from an unsatisfiable one and deserves its own message,
 	# rather than being converted into a fresh resolution nobody asked for.
-	@if [ ! -f "$(JULIA_PROJECT)/Manifest.toml" ]; then \
-		echo "ERROR: env/Manifest.toml missing -- Julia versions would float."; \
-		echo "       Restore it from git, or regenerate it deliberately with"; \
-		echo "       'make -C env julia-relock' and re-run the acceptance test."; \
-		exit 1; \
+	if [ ! -f "$(JULIA_PROJECT)/Manifest.toml" ]; then
+	  echo "ERROR: env/Manifest.toml missing -- Julia versions would float."
+	  echo "       Restore it from git, or regenerate it deliberately with"
+	  echo "       'make -C env julia-relock' and re-run the acceptance test."
+	  exit 1
 	fi
-	cd $(REPO_ROOT) && env/scripts/runjulia -e 'using Pkg; Pkg.instantiate()'
-	# Ask git, not the file's own contents.
-	#
-	# Comparing the manifest's julia_version against the running Julia does not
-	# work, because Pkg REWRITES Manifest.toml when it cannot honor it: on a
-	# runner with Julia 1.11.9 the committed 1.12.4 manifest was silently
-	# replaced by a 1.11.9 one, so by the time anything looked, the two agreed
-	# and the check reported a match. The evidence had been overwritten by the
-	# thing being checked.
-	#
-	# git still knows what was committed. A dirty Manifest.toml after a build IS
-	# the symptom -- the pin was not honored, it was replaced -- and it detects
-	# the case regardless of which Julia is involved.
-	cd $(REPO_ROOT) && if git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-	   && git ls-files --error-unmatch env/Manifest.toml >/dev/null 2>&1; then
-	  if git diff --quiet -- env/Manifest.toml; then
-	    echo ">> Manifest.toml unchanged: the committed package versions were installed."
-	  else
-	    echo ""
-	    echo "  ================================================================"
-	    echo "  NOT REPRODUCING THE PINNED VERSIONS"
-	    echo "  The build REWROTE env/Manifest.toml, so the installed package"
-	    echo "  versions are not the committed ones. Pkg does this instead of"
-	    echo "  failing when it cannot satisfy the manifest -- usually because"
-	    echo "  this machine runs a different Julia than the manifest was"
-	    echo "  resolved with."
-	    echo ""
-	    echo "  git diff --stat env/Manifest.toml   # what moved"
-	    echo "  git checkout env/Manifest.toml      # discard, keep the pin"
-	    echo "  ================================================================"
-	    echo ""
+	# .ONESHELL runs this recipe as one bash script without -e, so every
+	# failure needs its own exit. Before 2026-11-04 it had none: a failed
+	# Pkg.instantiate() fell through to the pin check, which passes on an
+	# untouched manifest, and the step reported success over a failed install.
+	for attempt in $$(seq 1 $(JULIA_PRECOMPILE_ATTEMPTS)); do
+	  (cd "$(REPO_ROOT)" && env/scripts/runjulia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(); $(JULIA_WARMUP)') && break
+	  if [ "$$attempt" = "$(JULIA_PRECOMPILE_ATTEMPTS)" ]; then
+	    echo "ERROR: Pkg.instantiate() failed after $(JULIA_PRECOMPILE_ATTEMPTS) attempts (see above)."
+	    exit 1
 	  fi
-	else
-	  echo ">> (not a git work tree, or Manifest.toml untracked -- pin NOT verified)"
+	  echo ">> Julia instantiate/precompile failed (attempt $$attempt of $(JULIA_PRECOMPILE_ATTEMPTS)); on macOS 27 usually a rejected package image."
+	  echo ">> Clearing $(JULIA_DEPOT_PATH)/compiled and retrying (the manifest is kept)..."
+	  rm -rf "$(JULIA_DEPOT_PATH)/compiled"
+	done
+	$(JULIA_CHECK_PIN)
+
+# Did the Julia pin hold? Ported from fire 2026-11-04, with one change a
+# template needs.
+#
+# Compare env/Manifest.toml with env/Manifest.toml.sha256, the hash recorded
+# when the pin was set (julia-pin) or last moved (julia-relock). Pkg REWRITES
+# Manifest.toml when it cannot install it as recorded, rather than failing --
+# on a runner with Julia 1.11.9 a committed 1.12.4 manifest was silently
+# replaced by a 1.11.9 one (here, 2026-08-16) -- so the manifest's own contents
+# prove nothing afterwards; comparing its julia_version with the running Julia
+# found them in agreement. A changed manifest after a build IS the symptom.
+#
+# Until 2026-11-04 this asked git and only printed a warning, and both were
+# wrong. The warning let `make environment` exit 0 and print "Environment setup
+# complete" over a re-resolved package set: in fire that was every fresh build
+# from 2026-08-16, after the registry retroactively declared a committed pair of
+# CUDA packages incompatible, and FixedEffectModels moved with it. And git is
+# absent from a replication package distributed as an archive, where the check
+# said "pin NOT verified" and carried on. A hash file ships with the archive.
+#
+# The change: the pin is OPT-IN, and the hash file is the switch. A template
+# cannot commit a manifest -- it pins packages only for the Julia it was
+# resolved with, and the achievable Julia depends on the host Python's OpenSSL
+# (see julia-install-via-python above) -- so in the template, and in any
+# project that has not turned it on, there is nothing to verify and the check
+# says so in one line and passes. Three states:
+#
+#   no Manifest.toml.sha256, manifest untracked  not enabled: say so, pass
+#   no Manifest.toml.sha256, manifest committed  FAIL: a pin nobody can verify
+#   Manifest.toml.sha256 present                 FAIL unless the hash matches
+#
+# The middle row catches a project that committed its manifest but not the
+# hash, which .gitignore ignores until it is told otherwise: the machine that
+# ran julia-pin passes, and every fresh clone would otherwise skip the check.
+# git is consulted only there, to decide whether a pin was intended.
+#
+# A variable rather than only a recipe so julia-instantiate can run it without
+# $(MAKE); see the comment above JULIA_PRECOMPILE_ATTEMPTS.
+JULIA_SHA256 = $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo "shasum -a 256")
+
+define JULIA_CHECK_PIN
+cd "$(ENV_DIR)" || exit 1
+if [ ! -f Manifest.toml.sha256 ]; then
+  if git -C "$(REPO_ROOT)" ls-files --error-unmatch env/Manifest.toml >/dev/null 2>&1; then
+    echo "ERROR: env/Manifest.toml is committed but env/Manifest.toml.sha256 is not,"
+    echo "       so nothing can verify that the Julia pin held. Record the hash and"
+    echo "       commit it with the manifest:"
+    echo "         make -C env julia-pin"
+    echo "       (.gitignore must track it too: !/env/Manifest.toml.sha256)"
+    exit 1
+  fi
+  echo ">> Julia package pin not enabled (no env/Manifest.toml.sha256): versions NOT verified."
+  echo "   A project that commits env/Manifest.toml turns the check on with: make -C env julia-pin"
+elif [ ! -f Manifest.toml ]; then
+  echo "ERROR: env/Manifest.toml.sha256 pins the Julia packages, but env/Manifest.toml is missing."
+  echo "       Restore it (git checkout env/Manifest.toml, or from the package archive),"
+  echo "       then: make -C env julia-instantiate"
+  exit 1
+elif [ "$$($(JULIA_SHA256) Manifest.toml | cut -d' ' -f1)" = "$$(cut -d' ' -f1 Manifest.toml.sha256)" ]; then
+  echo ">> Manifest.toml unchanged: the pinned Julia package versions were installed."
+else
+  echo ""
+  echo "  ================================================================"
+  echo "  ERROR: NOT REPRODUCING THE PINNED JULIA PACKAGES"
+  echo "  env/Manifest.toml no longer matches env/Manifest.toml.sha256, so"
+  echo "  the installed package versions are not the pinned ones. Pkg"
+  echo "  rewrites the manifest instead of failing when it cannot install"
+  echo "  it as recorded: usually this machine runs a different Julia than"
+  echo "  the manifest was resolved with, or something RESOLVED rather than"
+  echo "  instantiated."
+  echo ""
+  echo "  Results computed in Julia from this environment would not be a"
+  echo "  reproduction."
+  echo ""
+  echo "  Restore env/Manifest.toml (git checkout env/Manifest.toml, or"
+  echo "  from the package archive), then: make -C env julia-instantiate"
+  echo "  To move the pin on purpose instead: make -C env julia-relock"
+  echo "  ================================================================"
+  echo ""
+  exit 1
+fi
+endef
+
+.PHONY: julia-check-pin
+julia-check-pin:
+	@$(JULIA_CHECK_PIN)
+
+# Turn the pin check on: record the hash of the manifest this machine built.
+#
+# For a PROJECT, once `make environment` has run on the machines it cares about.
+# Then commit env/Manifest.toml and env/Manifest.toml.sha256 together, after
+# telling .gitignore to track both (delete its `/env/Manifest.toml` line and
+# add `!/env/Manifest.toml.sha256`). Never in the template itself.
+#
+# It refuses to overwrite an existing hash: once the pin is on, it moves only
+# through julia-relock, which says loudly that it moved. And it refuses to
+# bless a committed manifest the build has modified, since that is the very
+# rewrite the check exists to catch.
+.PHONY: julia-pin
+julia-pin:
+	@cd "$(ENV_DIR)" || exit 1
+	if [ ! -f Manifest.toml ]; then
+	  echo "ERROR: no env/Manifest.toml to pin. Build it first: make environment"
+	  exit 1
 	fi
+	if [ -f Manifest.toml.sha256 ]; then
+	  echo "ERROR: the Julia pin is already on (env/Manifest.toml.sha256 exists)."
+	  echo "       Move it deliberately with 'make -C env julia-relock'. To re-record"
+	  echo "       after restoring a manifest, delete env/Manifest.toml.sha256 first."
+	  exit 1
+	fi
+	if git -C "$(REPO_ROOT)" ls-files --error-unmatch env/Manifest.toml >/dev/null 2>&1 \
+	   && ! git -C "$(REPO_ROOT)" diff --quiet -- env/Manifest.toml; then
+	  echo "ERROR: env/Manifest.toml differs from the committed one, so pinning it"
+	  echo "       would record a manifest Pkg may have rewritten. Restore it"
+	  echo "       (git checkout env/Manifest.toml), or commit the change on purpose."
+	  exit 1
+	fi
+	$(JULIA_SHA256) Manifest.toml > Manifest.toml.sha256
+	echo ">> Recorded env/Manifest.toml.sha256; julia-check-pin now enforces it."
+	echo "   Commit env/Manifest.toml and env/Manifest.toml.sha256 together. In"
+	echo "   .gitignore, delete the '/env/Manifest.toml' line and add"
+	echo "   '!/env/Manifest.toml.sha256', or a fresh clone will lack them."
 
 all-env: python-env julia-install-via-python julia-instantiate stata-env
 
@@ -264,13 +382,30 @@ python-relock:
 # Rewrites env/Manifest.toml, which is the pin that matters most for results:
 # env/Project.toml alone admits any FixedEffectModels 1.x, and Julia computes
 # the estimates. Uses the repo-local bundled Julia, never a global juliaup one.
+#
+# Where the pin check is on (env/Manifest.toml.sha256 exists), the hash moves
+# with the manifest, so the two stay committable together. Where it is off --
+# the template -- no hash is created: turning the check on is julia-pin's job,
+# and a hash appearing as a side effect of relocking the template would make
+# every fresh clone of it fail. A failed Pkg.update() stops before the hash is
+# touched; with .ONESHELL and no -e, it used to fall through and report the
+# manifest rewritten.
 .PHONY: julia-relock
 julia-relock:
 	@JULIA_DEPOT_PATH="$(JULIA_DEPOT_PATH)" JULIA_CONDAPKG_BACKEND=Null \
 	  "$(JULIA_DEPOT_PATH)/pyjuliapkg/install/bin/julia" --project="$(JULIA_PROJECT)" \
-	  -e 'using Pkg; Pkg.update()'
-	@echo ""
-	@echo ">> env/Manifest.toml rewritten."
+	  -e 'using Pkg; Pkg.update()' \
+	  || { echo "ERROR: Pkg.update() failed; env/Manifest.toml.sha256 not updated."; exit 1; }
+	echo ""
+	if [ -f "$(ENV_DIR)/Manifest.toml.sha256" ]; then
+	  (cd "$(ENV_DIR)" && $(JULIA_SHA256) Manifest.toml > Manifest.toml.sha256)
+	  echo ">> env/Manifest.toml rewritten -- the Julia pin has MOVED."
+	  echo "   env/Manifest.toml.sha256 updated to match; commit both together."
+	else
+	  echo ">> env/Manifest.toml rewritten."
+	  echo "   (No pin check here: there is no env/Manifest.toml.sha256."
+	  echo "   A project turns it on with 'make -C env julia-pin'.)"
+	fi
 	@echo "   Verify with:     make verify && make check-baseline"
 	@echo "   Then review 'git diff env/Manifest.toml' before committing --"
 	@echo "   a major bump under a permissive [compat] range is easy to miss."

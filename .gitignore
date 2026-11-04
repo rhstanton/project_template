@@ -121,12 +121,20 @@ tests/TEST_IMPROVEMENTS.md
 # ignore, which is worse than not having it.
 #
 # YOUR project should commit it. It knows its platforms; a template does not.
-# The machinery is all here and stays: install_julia.py restores the manifest
-# rather than deleting it, julia-instantiate reports whether the pin survived,
-# and `make julia-relock` regenerates deliberately. Add the line back once you
-# have run `make environment` on the machines you care about:
+# The machinery is all here: install_julia.py never moves, deletes or
+# re-resolves the manifest, julia-instantiate FAILS the build if it changed
+# (julia-check-pin), and `make -C env julia-relock` moves it deliberately. Turn
+# it on once you have run `make environment` on the machines you care about:
 #
-#     !/env/Manifest.toml
+#     make -C env julia-pin     # writes env/Manifest.toml.sha256
+#
+# then DELETE the `/env/Manifest.toml` line below, ADD this one (the `*` at the
+# top ignores the hash file, and no extension rule allows it):
+#
+#     !/env/Manifest.toml.sha256
+#
+# and commit both files together. A committed manifest without its hash fails
+# every build, so a fresh clone cannot silently skip the check.
 #
 # An explicit ignore is required, not merely the absence of a "!" line: the
 # allowlist above has a general `!*.toml`, which would otherwise track this file

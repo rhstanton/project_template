@@ -861,6 +861,8 @@ help:
 	@echo "RE-PINNING (deliberate; never part of a normal build):"
 	@echo "  make -C env python-relock   uv lock --upgrade, then re-verify"
 	@echo "  make -C env julia-relock    Pkg.update(), rewrites env/Manifest.toml"
+	@echo "  make -C env julia-pin       Turn on the Julia pin check (a project, not the template)"
+	@echo "  make -C env julia-check-pin Fail unless env/Manifest.toml matches its hash"
 	@echo "  make -C env julia-check     Report the Julia juliacall resolves"
 	@echo "  make -C env python-paths    Show where the Python pins live"
 	@echo "  make -C env stata-list      List packages in the local adopath"

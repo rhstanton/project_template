@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The Julia layer carries fire's October 26, 2026 fixes.** `env/scripts/install_julia.py` never moves, renames or deletes `env/Manifest.toml` (the failure retry used to move it aside and re-resolve, and the juliacall import used to hide it), and retries a failed package install up to ten times, clearing `.julia/compiled` before each retry: on macOS 27 the kernel kills Julia processes loading freshly compiled package images, and a rejected image stays rejected until the cache is cleared. `make -C env julia-instantiate` retries the same way, loads every dependency inside its loop, and exits non-zero when the attempts run out (a failed instantiate used to fall through and report success). If `env/juliapkg.json` pins an exact Julia, a bundled Julia of another version is replaced; with no `"julia"` key, as in the template, nothing is checked.
+- **The Julia pin check fails the build, and is opt-in.** `make -C env julia-check-pin` compares `env/Manifest.toml` with `env/Manifest.toml.sha256` instead of asking `git diff` and printing a warning. With no hash file (the template) it says the pin is not enabled and passes; a project turns it on with the new `make -C env julia-pin` and commits both files. `julia-relock` moves the hash with the manifest where the pin is on. See `docs/julia_python_integration.md`, "Pinning the Julia packages".
+
+### Removed
+- `env/Makefile` no longer exports `JULIAPKG_PROJECT`, a name juliapkg never reads (the real one is `PYTHON_JULIAPKG_PROJECT`).
+
 ## [2.2.0] - 2026-05-27
 
 ### Changed
