@@ -55,10 +55,14 @@ started from.
 
 ## Why the order matters
 
-- **Bootstrap before `make environment`.** Bootstrap edits `pyproject.toml`
-  (dropping the `juliacall` dependency), the Makefiles, `shared/config.py` and
-  the docs. Running it afterwards means rebuilding a multi-gigabyte environment
-  you just built.
+- **Bootstrap before `make environment`.** Use Python 3.11 or later for
+  bootstrap. When you remove Julia, bootstrap uses the standard library's
+  `tomllib` to read the dependency graph. It drops `juliacall` from
+  `pyproject.toml` and removes the packages only Julia needs from both
+  `uv.lock` and `env/requirements/base.txt`. All remaining pins and hashes
+  stay the same. This matters because `uv sync --frozen` trusts the lock
+  even if you change the project dependencies. The verification step checks
+  for `env/Project.toml` before importing the Julia bridge.
 - **Clone with `--recursive`.** Without it, `lib/repro-tools/` is empty and the
   `include` in the Makefile fails. Recover with
   `git submodule update --init --recursive`.

@@ -93,10 +93,10 @@ jobs:
           # variant name can both contain the language name (a tree at
           # .../no-stata/ makes every path a false positive), so match on the
           # COMMANDS the plan would run, not on any occurrence of the word.
-          plan=$(make -n environment 2>/dev/null | sed 's#/[^ ]*/##g')
+          plan=$(make -n environment verify 2>/dev/null | sed 's#/[^ ]*/##g')
           if [[ "${{ matrix.flags }}" == *"--remove-julia"* || "${{ matrix.flags }}" == *"--python-only"* ]]; then
             if echo "$plan" | grep -Ei "runjulia|install_julia|juliacall|julia-instantiate|juliapkg"; then
-              echo "::error::Julia was removed, but 'make environment' still plans Julia work (orphaned recipe?)"
+              echo "::error::Julia was removed, but environment or verify still plans Julia work"
               fail=1
             fi
             if [[ -e env/scripts/runjulia ]]; then
@@ -128,6 +128,9 @@ jobs:
             echo "::error::Backslash-space found: a line continuation was mangled by pruning"
             exit 1
           fi
+
+      - name: Check the bootstrapped lock before the frozen install
+        run: uv lock --check
 
       - name: Set up environment
         run: make environment

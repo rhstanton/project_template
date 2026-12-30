@@ -170,25 +170,99 @@ def remove_stata_files(repo_root: Path) -> None:
     remove_language_tree_lines(repo_root, STATA_FILES + [".stata"])
 
 
+def without_julia_lock(text: str) -> tuple[str, set[str]]:
+    """Drop the Julia branch of the template's uv.lock without resolving new pins."""
+    if sys.version_info < (3, 11):
+        raise SystemExit("Run bootstrap with Python 3.11 or later to read uv.lock.")
+    import tomllib
+
+    # Only remove the project's direct dependency and its requires-dist entry.
+    # Keep all other packages' records (including wheel URLs and hashes) verbatim.
+    header, *blocks = text.split("[[package]]\n")
+    packages = tomllib.loads(text)["package"]
+    roots = [p["name"] for p in packages if p["source"].get("virtual") == "."]
+    if len(roots) != 1 or len(blocks) != len(packages):
+        raise ValueError("Expected the template's single-project uv.lock format")
+    root = roots[0]
+    graph: dict[str, set[str]] = {}
+    for i, package in enumerate(packages):
+        if package["name"] == root:
+            blocks[i], count = re.subn(
+                r'^    \{ name = "juliacall"(?:, specifier = "[^"]+")? \},\n',
+                "",
+                blocks[i],
+                flags=re.MULTILINE,
+            )
+            if count != 2:
+                raise ValueError("Expected juliacall in both project dependency lists")
+        deps = graph.setdefault(package["name"], set())
+        deps.update(d["name"] for d in package.get("dependencies", []))
+        for key in ("dev-dependencies", "optional-dependencies"):
+            for group in package.get(key, {}).values():
+                deps.update(d["name"] for d in group)
+
+    # Follow every retained dependency, including platform-specific alternatives.
+    # For example, tomli is also a direct dependency of the Python project.
+    graph[root].remove("juliacall")
+    keep = set()
+    pending = {root}
+    while pending:
+        name = pending.pop()
+        keep.add(name)
+        pending.update(graph[name] - keep)
+    removed = graph.keys() - keep
+    if not {"juliacall", "juliapkg"} <= removed:
+        raise ValueError("Another dependency still requires Julia")
+    result = header + "".join(
+        "[[package]]\n" + block
+        for package, block in zip(packages, blocks, strict=True)
+        if package["name"] in keep
+    )
+    return result, removed
+
+
+def without_requirements(text: str, removed: set[str]) -> str:
+    """Prune the same packages from uv's hash-pinned pip export."""
+    blocks = re.split(r"(?m)(?=^[\w.-]+==)", text)
+    kept = []
+    for block in blocks:
+        if block.partition("==")[0] in removed:
+            continue
+        # Shared packages can lose a parent in the generated "via" comments.
+        block = re.sub(
+            r"(?m)^    #   ([\w.-]+)\n",
+            lambda m: "" if m[1] in removed else m[0],
+            block,
+        )
+        kept.append(
+            re.sub(r"    # via\n    #   ([\w.-]+)\n\Z", r"    # via \1\n", block)
+        )
+    return "".join(kept)
+
+
 def update_pyproject(repo_root: Path, remove_julia: bool) -> None:
-    """Remove the juliacall dependency from pyproject.toml if requested."""
+    """Keep the Python manifest, frozen install and pip export in agreement."""
     if not remove_julia:
         return
 
     print("\n📝 Updating pyproject.toml...")
     pyproject = repo_root / "pyproject.toml"
 
-    if not pyproject.exists():
-        print("  ⚠ pyproject.toml not found")
-        return
-
-    content = pyproject.read_text()
-
-    # Remove the juliacall dependency line (keeps the rest of dependencies intact)
-    content = re.sub(r'\n\s*"juliacall[^"\n]*",', "\n", content)
-
+    lock = repo_root / "uv.lock"
+    export = repo_root / "env/requirements/base.txt"
+    content, count = re.subn(
+        r'^    "juliacall==[^"]+",\n', "", pyproject.read_text(), flags=re.MULTILINE
+    )
+    if count != 1:
+        raise ValueError("Expected one juliacall dependency in pyproject.toml")
+    locked, removed = without_julia_lock(lock.read_text())
+    requirements = without_requirements(export.read_text(), removed)
     pyproject.write_text(content)
-    print("  ✓ Removed juliacall dependency (run `uv lock` to refresh the lockfile)")
+    lock.write_text(locked)
+    export.write_text(requirements)
+    print(
+        f"  ✓ Removed Julia dependencies from both installs: {', '.join(sorted(removed))}"
+    )
 
 
 TEMPLATE_ORIGIN_FILE = "template-origin.toml"
@@ -977,8 +1051,8 @@ def interactive_mode(repo_root: Path) -> None:
     remove_stata = not use_stata
 
     if remove_julia:
-        remove_julia_files(repo_root)
         update_pyproject(repo_root, remove_julia=True)
+        remove_julia_files(repo_root)
         remove_language_analyses(repo_root, JULIA_ANALYSES)
 
     if remove_stata:
@@ -1082,8 +1156,8 @@ def main():
 
     # Apply requested changes
     if args.remove_julia:
-        remove_julia_files(repo_root)
         update_pyproject(repo_root, remove_julia=True)
+        remove_julia_files(repo_root)
         remove_language_analyses(repo_root, JULIA_ANALYSES)
 
     if args.remove_stata:

@@ -294,16 +294,19 @@ environment: all-env
 # python.yml on every `conda env create`, and it is why the environment behind a
 # submitted paper turned out not to be reconstructible.
 #
-# With --frozen, a lockfile that no longer matches pyproject.toml is an ERROR
-# rather than a silent update. That is the point. Re-pinning is a deliberate
-# act: `make -C env python-relock`, then re-run the acceptance test.
+# --frozen trusts uv.lock without checking pyproject.toml. Bootstrap must
+# prune both, and the variant workflow checks their agreement before sync.
 python-env: ensure-uv
 	@echo ">> Syncing Python environment with uv -> $(VENV)"
 	@cd $(REPO_ROOT) && uv sync --frozen
 
 python-check:
+ifneq ($(wildcard $(ENV_DIR)/Project.toml),)
 	@echo ">> checking Python can import juliacall from $(VENV)"
 	@cd $(REPO_ROOT) && $(REPO_ROOT)/env/scripts/runpython -c 'import sys; print("PY:", sys.executable); import juliacall; print("OK: juliacall", getattr(juliacall, "__version__", ""))'
+else
+	@$(REPO_ROOT)/env/scripts/runpython --version
+endif
 
 python-clean:
 	@echo ">> removing $(VENV)"
